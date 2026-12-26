@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Geste juste</title>
+<meta name="claude:search" content="Entraîneur de tennis en réalité virtuelle (WebXR) pour casque Quest. On travaille le coup droit, le revers et le service avec une raquette fantôme à suivre, puis des balles notées sur la préparation, le point d'impact, la trajectoire, le tamis et la finition. Sans casque, un joueur en 3D montre chaque geste au ralenti. Court en terre battue.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@500;700;900&display=swap">
+<style>
+:root{color-scheme:light;--clay:#c4552d;--deep:#12382f;--line:#fffaf0;--ball:#dcf03c}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;overflow:hidden;background:#a9d3e8;color:var(--line);font:500 16px/1.45 Rubik,system-ui,sans-serif}
+canvas{position:fixed;top:0;left:0;display:block;touch-action:none}
+button{font:inherit;border:0;cursor:pointer;min-height:46px;border-radius:10px;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{position:fixed;inset:16px 16px auto;z-index:1;pointer-events:none;color:var(--line);text-shadow:0 1px 10px #12382f,0 0 3px #12382f}
+h1{font-size:clamp(36px,9vw,64px);font-weight:900;line-height:1;margin:0;letter-spacing:-.02em}
+header p{margin:6px 0 0;max-width:32ch}
+#panel{position:fixed;z-index:1;left:0;right:0;bottom:0;background:var(--deep);padding:14px 16px 18px}
+#in{max-width:640px;margin:auto;display:grid;gap:10px}
+#phase{min-height:76px}@media(max-width:560px){#phase{min-height:100px}}
+#phase b{display:block;font-size:21px;font-weight:700;color:var(--ball)}
+#row{display:flex;gap:8px}
+#row button{flex:1;background:#245346;color:var(--line)}
+#row button[aria-pressed=true]{background:var(--line);color:var(--deep);font-weight:700}
+label{display:flex;align-items:center;gap:12px;font-size:15px}
+input[type=range]{flex:1;height:32px;accent-color:var(--ball)}
+#vr{background:var(--ball);color:var(--deep);font-weight:700;font-size:18px}
+#vr:disabled{background:#245346;color:#c9d8d0;cursor:default}
+#note{margin:0;font-size:14px}
+</style>
+<header><h1>Geste juste</h1><p>Regarde le geste ici, puis travaille-le au casque. Glisse pour tourner autour du joueur.</p></header>
+<div id="panel"><div id="in">
+  <div id="phase"><b id="pn">Chargement du court…</b><span id="pt"></span></div>
+  <div id="row"><button id="s-cd" data-s="cd">Coup droit</button><button id="s-rv" data-s="rv">Revers</button><button id="s-sv" data-s="sv">Service</button></div>
+  <label for="speed">Vitesse <input id="speed" type="range" min="10" max="100" value="35"><span id="sv">35 %</span></label>
+  <button id="vr" disabled>Recherche du casque…</button>
+  <p id="note">Au casque : dragonne au poignet et 2 m libres autour de toi.</p>
+</div></div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+let T;
+try { T = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js'); }
+catch (e) { $('pn').textContent = 'Impossible de charger le moteur 3D'; $('pt').textContent = 'Vérifie la connexion internet, puis recharge la page.'; throw e; }
+const V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z), { clamp, lerp } = T.MathUtils;
+
+/* ---------- réglages ---------- */
+const CFG = {
+  serie: 10,          // balles par série
+  pause: 4.5,         // secondes entre deux balles, pour lire le retour
+  restitution: 0.4,   // nervosité du cordage
+  sweet: [0.155, 0.2] // demi-largeur et demi-longueur du tamis, un peu généreuses
+};
+// zones visées. impact = distance devant la tête, lat = distance sur le côté, monte = angle bas vers haut, tamis = ouverture
+const GOAL = {
+  cd:  { impact: [0.28, 0.68], lat: [0.5, 1.0],  monte: [10, 40], tamis: [-14, 4] },
+  rv2: { impact: [0.25, 0.65], lat: [0.35, 0.9], monte: [10, 40], tamis: [-14, 4] },
+  rv1: { impact: [0.4, 0.85],  lat: [0.45, 1.0], monte: [8, 40],  tamis: [-14, 5] },
+  sv:  { impact: [0.08, 0.6],  tamis: [-16, 2] }
+};
+
+/* ---------- gestes de référence (droitier, yeux à 1,65 m, x droite, z vers l'arrière) ----------
+   [temps, main xyz, direction du manche vers la tête xyz, autre main xyz, rotation des épaules en degrés] */
+const MOVES = {
+  cd: { dur: 1.5, keys: [
+    [0,    [.12, 1.05, -.42], [-.3, .75, -.5], [-.05, 1.12, -.5], 0],
+    [.36,  [.5, 1.22, .16],   [.3, .85, .4],   [.4, 1.25, -.35], -80],
+    [.55,  [.58, .8, .28],    [.4, -.25, .85], [.15, 1.2, -.42], -68],
+    [.68,  [.34, .98, -.42],  [1, -.08, .05],  [-.15, 1.1, -.2], -12],
+    [.78,  [.1, 1.2, -.66],   [.6, .35, -.7],  [-.2, 1.1, -.18], 15],
+    [1,    [-.33, 1.42, -.24],[-.5, .25, .8],  [-.3, 1.2, -.22], 45]],
+    phases: [['Attente', 'Raquette devant toi, genoux souples, petit appui quand l\'adversaire frappe.'], ['Préparation', 'Tourne les épaules dès que la balle vient vers toi, pas seulement le bras.'], ['Descente', 'La tête de raquette passe sous la hauteur de la balle.'], ['Impact', 'Devant le corps, tamis vertical, bras relâché.'], ['Accompagnement', 'Continue vers le filet pendant que la raquette monte.'], ['Finition', 'La main termine au-dessus de l\'épaule opposée.']] },
+  rv2: { dur: 1.5, keys: [
+    [0,    [.05, 1.05, -.42], [-.3, .75, -.5],  null, 0],
+    [.36,  [-.4, 1.15, .08],  [-.35, .8, .5],   null, 80],
+    [.55,  [-.46, .82, .16],  [-.4, -.22, .88], null, 70],
+    [.68,  [-.18, .96, -.44], [-1, -.08, .05],  null, 18],
+    [.78,  [.05, 1.18, -.62], [-.6, .35, -.7],  null, -12],
+    [1,    [.33, 1.42, -.2],  [.5, .25, .8],    null, -42]],
+    phases: [['Attente', 'Raquette devant toi, les deux mains déjà sur le manche.'], ['Préparation', 'Tourne les épaules, les deux mains restent ensemble.'], ['Descente', 'La tête de raquette passe sous la hauteur de la balle.'], ['Impact', 'Devant la hanche avant, tamis vertical, la main du haut pousse.'], ['Accompagnement', 'Traverse la balle vers le filet en montant.'], ['Finition', 'Les mains terminent au-dessus de l\'épaule opposée.']] },
+  rv1: { dur: 1.5, keys: [
+    [0,    [.05, 1.05, -.42], [-.3, .75, -.5],  [-.12, 1.2, -.5], 0],
+    [.36,  [-.38, 1.2, .06],  [-.2, .85, .45],  [-.42, 1.35, .1], 88],
+    [.55,  [-.42, .85, .1],   [-.4, -.2, .88],  [-.4, 1.0, .2], 82],
+    [.68,  [-.28, .98, -.6],  [-1, -.05, .03],  [-.35, .95, .2], 52],
+    [.78,  [.05, 1.25, -.75], [-.6, .5, -.6],   [-.35, 1.0, .28], 40],
+    [1,    [.55, 1.62, -.35], [.35, .9, .1],    [-.35, 1.05, .35], 22]],
+    phases: [['Attente', 'Raquette devant toi, l\'autre main tient le cœur.'], ['Préparation', 'Épaules bien de profil, l\'autre main tire la raquette en arrière.'], ['Descente', 'Bras relâché, la tête de raquette passe sous la balle.'], ['Impact', 'Plus tôt qu\'en coup droit : loin devant, bras tendu, poignet ferme.'], ['Accompagnement', 'La main monte vers le filet, l\'autre bras reste derrière.'], ['Finition', 'Bras haut et ouvert, poitrine encore de profil.']] },
+  sv: { dur: 2.2, keys: [
+    [0,    [.12, 1.05, -.42], [-.15, .35, -.9], [.0, 1.05, -.5], -45],
+    [.36,  [.45, 1.5, .18],   [-.1, .95, -.1],  [-.12, 2.12, -.32], -80],
+    [.55,  [.34, 1.62, .22],  [.05, -.9, .35],  [-.1, 1.6, -.32], -55],
+    [.68,  [.2, 2.06, -.3],   [0, 1, -.06],     [-.12, 1.15, -.15], 0],
+    [.78,  [.0, 1.45, -.62],  [-.2, -.3, -.9],  [-.15, 1.1, -.12], 28],
+    [1,    [-.4, .8, -.22],   [-.35, -.6, .6],  [-.25, 1.1, -.1], 55]],
+    phases: [['Départ', 'De profil, balle et raquette ensemble, prise marteau.'], ['Position trophée', 'Bras de lancer tendu vers la balle, coude de frappe à hauteur d\'épaule.'], ['Boucle', 'La tête de raquette tombe dans ton dos, le coude reste haut.'], ['Impact', 'Bras tendu au plus haut, légèrement devant toi.'], ['Accompagnement', 'L\'avant-bras tourne vers l\'extérieur, la raquette plonge.'], ['Finition', 'La main termine en bas, du côté opposé.']] }
+};
+const REACH = 0.47; // de la main au centre du tamis
+/* pose interpolée (Hermite) à l'instant u, pour une taille et un côté donnés */
+function pose(id, u, k = 1, side = 1) {
+  const K = MOVES[id].keys; let i = 0; while (i < K.length - 2 && u > K[i + 1][0]) i++;
+  const a = K[i], b = K[i + 1], p = K[i - 1] || a, n = K[i + 2] || b, h = b[0] - a[0], t = clamp((u - a[0]) / h, 0, 1), t2 = t * t, t3 = t2 * t;
+  const f = (P, A, B, N) => { const ma = p === a ? 0 : (B - P) / (b[0] - p[0]) * h, mb = n === b ? 0 : (N - A) / (n[0] - a[0]) * h; return (2 * t3 - 3 * t2 + 1) * A + (t3 - 2 * t2 + t) * ma + (3 * t2 - 2 * t3) * B + (t3 - t2) * mb; };
+  const vec = c => a[c] ? V(...[0, 1, 2].map(j => f(p[c][j], a[c][j], b[c][j], n[c][j]))) : null;
+  const hand = vec(1), dir = vec(2).normalize(), off = vec(3) || hand.clone().addScaledVector(dir, 0.1);
+  hand.multiplyScalar(k); off.multiplyScalar(k); hand.x *= side; dir.x *= side; off.x *= side;
+  return { hand, dir, off, turn: f(p[4], a[4], b[4], n[4]) * side * Math.PI / 180, center: hand.clone().addScaledVector(dir, REACH) };
+}
+function faceNormal(id, u, k, side, dir) { // le tamis regarde là où va la raquette
+  const n = pose(id, Math.min(1, u + .02), k, side).center.sub(pose(id, Math.max(0, u - .02), k, side).center); n.y *= .15; if (Math.abs(u - .68) < .03) n.set(0, 0, -1);
+  n.addScaledVector(dir, -n.dot(dir)); return n.lengthSq() < 1e-8 ? V(0, 0, -1) : n.normalize();
+}
+
+/* ---------- rendu ---------- */
+const renderer = new T.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local-floor'); renderer.xr.setFoveation(0.6);
+document.body.prepend(renderer.domElement);
+const scene = new T.Scene(); scene.background = new T.Color(0xa9d3e8); scene.fog = new T.Fog(0xa9d3e8, 40, 130);
+const camera = new T.PerspectiveCamera(50, 1, 0.05, 250), rig = new T.Group(); rig.add(camera); scene.add(rig);
+const inXR = () => renderer.xr.isPresenting;
+function resize() { if (inXR()) return; const h = Math.max(200, innerHeight - $('panel').offsetHeight); camera.aspect = innerWidth / h; camera.fov = 46; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, h); renderer.render(scene, camera); }
+new ResizeObserver(resize).observe($('panel'));
+addEventListener('resize', resize);
+const lam = (color, o = {}) => new T.MeshLambertMaterial({ color, ...o }), bas = (color, o = {}) => new T.MeshBasicMaterial({ color, ...o });
+const G = { s: new T.SphereGeometry(1, 20, 14), c: new T.CylinderGeometry(1, 1, 1, 14), b: new T.BoxGeometry(1, 1, 1) };
+const mesh = (g, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => { const o = new T.Mesh(g, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); return o; };
+
+/* ---------- court ---------- */
+scene.add(new T.HemisphereLight(0xe9f4ff, 0xc77a55, 2)); const sun = new T.DirectionalLight(0xfff0d0, 2.2); sun.position.set(6, 12, 7); scene.add(sun);
+const BASE = -0.3, NET = BASE - 11.885, FAR = BASE - 23.77, SVC = 6.4, MACH = V(0, 1, FAR + 1.6);
+{
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256; const c = cv.getContext('2d'); c.fillStyle = '#c4552d'; c.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2600; i++) { c.fillStyle = Math.random() < .5 ? 'rgba(255,190,150,.12)' : 'rgba(90,25,10,.1)'; c.fillRect(Math.random() * 256, Math.random() * 256, 2, 2); }
+  const tx = new T.CanvasTexture(cv); tx.wrapS = tx.wrapT = T.RepeatWrapping; tx.repeat.set(16, 22); tx.colorSpace = T.SRGBColorSpace; tx.anisotropy = 8;
+  const f = mesh(new T.PlaneGeometry(26, 42).rotateX(-Math.PI / 2), lam(0xffffff, { map: tx }), 0, 0, NET); scene.add(f, mesh(new T.PlaneGeometry(260, 260).rotateX(-Math.PI / 2), lam(0x6f9e55), 0, -.05, NET));
+  const L = bas(0xfffaf0), line = (x, z, w, d) => scene.add(mesh(G.b, L, x, .003, z, w, .01, d));
+  for (const z of [BASE, FAR]) line(0, z, 10.97, .1); for (const x of [-5.485, 5.485, -4.115, 4.115]) line(x, NET, .06, 23.77);
+  for (const s of [-1, 1]) line(0, NET + s * SVC, 8.23, .06); line(0, NET, .06, SVC * 2); line(0, BASE - .1, .06, .2);
+  // filet
+  const nc = document.createElement('canvas'); nc.width = nc.height = 32; const n = nc.getContext('2d'); n.strokeStyle = '#1c2a26'; n.lineWidth = 4; n.strokeRect(0, 0, 32, 32); const nt = new T.CanvasTexture(nc); nt.wrapS = nt.wrapT = T.RepeatWrapping; nt.repeat.set(170, 13);
+  scene.add(mesh(new T.PlaneGeometry(12.8, .92), bas(0xffffff, { map: nt, transparent: true, side: T.DoubleSide }), 0, .47, NET), mesh(G.b, L, 0, .93, NET, 12.8, .07, .03));
+  for (const s of [-1, 1]) scene.add(mesh(G.c, lam(0x12382f), s * 6.4, .53, NET, .045, 1.07, .045));
+  // bâches et arbres
+  const tarp = lam(0x1f5e4c); scene.add(mesh(G.b, tarp, 0, 1.5, NET - 20.9, 26, 3, .1), mesh(G.b, tarp, 0, 1.5, NET + 20.9, 26, 3, .1)); for (const s of [-1, 1]) scene.add(mesh(G.b, tarp, s * 13, 1.5, NET, .1, 3, 42));
+  const im = new T.InstancedMesh(new T.IcosahedronGeometry(1, 1), lam(0x3f7a45), 70), o = new T.Object3D();
+  for (let i = 0; i < 70; i++) { const a = i / 70 * 6.283, r = 1 + .25 * Math.sin(i * 7); o.position.set(Math.sin(a) * 24 * r, 3 + Math.sin(i * 3) * 1.2, NET - Math.cos(a) * 34 * r); o.scale.setScalar(3.4 + Math.sin(i * 5)); o.updateMatrix(); im.setMatrixAt(i, o.matrix); } im.frustumCulled = false; scene.add(im);
+}
+const machine = new T.Group(), lamp = mesh(G.s, bas(0x3d4a45), 0, 1.35, .28, .07);
+machine.add(mesh(G.b, lam(0x23312c), 0, .75, 0, .6, .9, .5), mesh(G.b, lam(0xdcf03c), 0, 1.24, 0, .66, .1, .56), mesh(G.c, lam(0x111111), 0, 1, .3, .1, .25, .1), lamp); machine.children[2].rotation.x = Math.PI / 2;
+for (const s of [-1, 1]) { const w = mesh(G.c, lam(0x111111), s * .34, .2, 0, .2, .08, .2); w.rotation.z = Math.PI / 2; machine.add(w); } machine.position.set(0, 0, MACH.z - .4); scene.add(machine);
+
+/* ---------- raquette (axe du manche -z, normale du tamis x) ---------- */
+function makeRacket(frame, ghost) {
+  const g = new T.Group(), o = ghost ? { transparent: true, opacity: .6, depthWrite: false } : {}, m = lam(frame, o), hm = lam(ghost ? frame : 0x222222, o);
+  const handle = mesh(G.c, hm, 0, 0, -.02, .016, .22, .016); handle.rotation.x = Math.PI / 2; g.add(handle);
+  for (const s of [-1, 1]) { const a = V(0, 0, -.12), b = V(0, s * .075, -.33), q = mesh(G.c, m, 0, 0, 0, .009, a.distanceTo(b), .009); q.position.copy(a).lerp(b, .5); q.quaternion.setFromUnitVectors(V(0, 1, 0), b.sub(a).normalize()); g.add(q); }
+  const hoop = new T.Mesh(new T.TorusGeometry(1, .075, 8, 40).rotateY(Math.PI / 2), m); hoop.scale.set(.13, .13, .165); hoop.position.z = -REACH; g.add(hoop);
+  const P = []; for (let i = -5; i <= 5; i++) { const y = i / 6, r = Math.sqrt(1 - y * y); P.push(0, y * .13, -REACH - r * .165, 0, y * .13, -REACH + r * .165, 0, -r * .13, -REACH + y * .165, 0, r * .13, -REACH + y * .165); }
+  g.add(new T.LineSegments(new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(P, 3)), new T.LineBasicMaterial({ color: ghost ? frame : 0xfffaf0, transparent: true, opacity: ghost ? .5 : .9 })));
+  g.userData.m = m; return g;
+}
+const mat = new T.Matrix4();
+function setRacket(r, id, u, k, side, origin, p = pose(id, u, k, side)) {
+  const z = p.dir.clone().negate(), x = faceNormal(id, u, k, side, p.dir), y = z.clone().cross(x); r.quaternion.setFromRotationMatrix(mat.makeBasis(x, y, z)); r.position.copy(p.hand).add(origin); return p;
+}
+const racket = makeRacket(0xe8412f), ghost = makeRacket(0x1f6feb, true), coachRacket = makeRacket(0xe8412f); scene.add(ghost); ghost.visible = false;
+
+/* ---------- joueur modèle ---------- */
+const man = new T.Group(); scene.add(man);
+const skin = lam(0xc98f6b), shirt = lam(0xfffaf0), short = lam(0x12382f), limb = (m, r) => { const q = mesh(G.c, m, 0, 0, 0, r, 1, r); man.add(q); return q; }, joint = (m, r) => { const q = mesh(G.s, m, 0, 0, 0, r); man.add(q); return q; };
+const B = { torso: new T.Group(), head: new T.Group(), hip: joint(short, .16), arms: [0, 1].map(() => [limb(shirt, .05), limb(skin, .036), joint(shirt, .062), joint(skin, .042), joint(skin, .046)]), legs: [0, 1].map(() => [limb(short, .078), limb(skin, .046), joint(skin, .056), mesh(G.s, shirt, 0, 0, 0, .06, .05, .14)]) };
+B.torso.add(mesh(G.s, shirt, 0, .12, 0, .2, .3, .13), mesh(G.s, shirt, 0, .27, 0, .2, .1, .11)); B.head.add(mesh(G.s, skin, 0, 0, 0, .1, .125, .11), mesh(G.s, short, 0, .05, .01, .106, .085, .115), mesh(G.b, short, 0, .045, -.13, .13, .015, .12), mesh(G.c, skin, 0, -.14, .02, .045, .12, .045)); man.add(B.torso, B.head, coachRacket); B.legs.forEach(l => man.add(l[3]));
+const up = V(0, 1, 0), bone = (m, a, b) => { const d = b.clone().sub(a), l = d.length(); m.position.copy(a).lerp(b, .5); m.scale.y = l; m.quaternion.setFromUnitVectors(up, d.divideScalar(l || 1)); };
+function ik(a, b, l, pole) { const d = b.clone().sub(a), D = d.length(), h = Math.sqrt(Math.max(0, l * l - D * D / 4)); d.normalize(); const p = pole.clone().addScaledVector(d, -pole.dot(d)).normalize(); return a.clone().lerp(b, .5).addScaledVector(p, h); }
+function poseMan(id, u, side) {
+  const p = pose(id, u, 1, side), dip = .07 * Math.min(1, Math.abs(p.turn)) * (u < .62 ? 1 : .3), hip = V(0, .93 - dip, .06), tw = p.turn;
+  B.hip.position.copy(hip); B.hip.scale.set(.16, .13, .13); B.hip.rotation.y = tw * .5; B.torso.position.set(0, 1.1 - dip, .04); B.torso.rotation.set(-.08, tw, 0, 'YXZ'); B.head.position.set(0, 1.62 - dip, 0); B.head.rotation.set(id === 'sv' && u > .2 && u < .68 ? .6 : 0, tw * .15, 0);
+  [side, -side].forEach((s, i) => { // bras de frappe, puis l'autre
+    const hi = id === 'sv' && (i ? u > .15 && u < .6 : u > .3 && u < .75) ? .06 : 0, sh = V(s * .21 * Math.cos(tw), 1.4 - dip + hi, .03 - s * .21 * Math.sin(tw)), h = i ? p.off : p.hand, e = ik(sh, h, .3, V(s * .7, id === 'sv' && !i ? .1 : -1, .45)), a = B.arms[i];
+    bone(a[0], sh, e); bone(a[1], e, h); a[2].position.copy(sh); a[3].position.copy(e); a[4].position.copy(h);
+  });
+  [1, -1].forEach((s, i) => { const f = V(s * .24 * Math.cos(tw * .55), .06, .1 - s * .24 * Math.sin(tw * .55)), a = V(s * .1 * Math.cos(tw * .5), hip.y - .05, .06 - s * .1 * Math.sin(tw * .5)), k = ik(a, f.clone().setY(.1), .43, V(-Math.sin(tw * .5) * .4 + s * .15, 0, -1)), l = B.legs[i]; bone(l[0], a, k); bone(l[1], k, f.clone().setY(.1)); l[2].position.copy(k); l[3].position.copy(f).add(V(0, 0, -.04)); l[3].rotation.y = tw * .5; });
+  setRacket(coachRacket, id, u, 1, side, V(), p); return p;
+}
+
+/* ---------- traces : ton geste et le geste de référence ---------- */
+const dots = (color, n, r) => { const m = new T.InstancedMesh(G.s, bas(color), n); m.frustumCulled = false; m.count = 0; m.userData.r = r; scene.add(m); return m; }, refDots = dots(0x1f6feb, 44, .009), myDots = dots(0xffb000, 60, .013), dO = new T.Object3D();
+function setDots(m, pts) { m.count = Math.min(pts.length, m.instanceMatrix.count); for (let i = 0; i < m.count; i++) { dO.position.copy(pts[i]); dO.scale.setScalar(m.userData.r); dO.updateMatrix(); m.setMatrixAt(i, dO.matrix); } m.instanceMatrix.needsUpdate = true; }
+
+/* ---------- panneaux ---------- */
+const F = (s, w = 700) => `${w} ${s}px Rubik,system-ui,sans-serif`;
+function board(w, h, mw) { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const tex = new T.CanvasTexture(cv); tex.colorSpace = T.SRGBColorSpace; tex.anisotropy = 4; const m = new T.Mesh(new T.PlaneGeometry(mw, mw * h / w), bas(0xffffff, { map: tex, transparent: true, fog: false })); m.visible = false; scene.add(m); return { m, w, h, c: cv.getContext('2d'), tex, btns: [] }; }
+const ui = board(1100, 1000, 1.75), fb = board(900, 900, 1.35); ui.m.position.set(0, 1.45, -2);
+function bg(b) { b.c.clearRect(0, 0, b.w, b.h); b.c.fillStyle = '#12382f'; b.c.beginPath(); b.c.roundRect(0, 0, b.w, b.h, 36); b.c.fill(); b.c.textBaseline = 'middle'; b.c.textAlign = 'left'; b.btns = []; }
+function text(b, s, x, y, size, col = '#fffaf0', weight = 500, max = 0) { const c = b.c; c.font = F(size, weight); c.fillStyle = col; if (!max) { c.fillText(s, x, y); return y; } let l = ''; for (const w of s.split(' ')) { if (c.measureText(l + w).width > max && l) { c.fillText(l, x, y); y += size * 1.25; l = ''; } l += w + ' '; } c.fillText(l, x, y); return y; }
+function btn(b, s, x, y, w, h, on, cb, main) { const c = b.c, i = b.btns.length, hov = b.hover === i; c.fillStyle = main ? '#dcf03c' : on ? '#fffaf0' : hov ? '#3a7463' : '#245346'; c.beginPath(); c.roundRect(x, y, w, h, 18); c.fill(); if (hov) { c.strokeStyle = '#fff'; c.lineWidth = 6; c.stroke(); } c.font = F(main ? 44 : 36, on || main ? 700 : 500); c.fillStyle = on || main ? '#12382f' : '#fffaf0'; c.textAlign = 'center'; c.fillText(s, x + w / 2, y + h / 2 + 2); c.textAlign = 'left'; b.btns.push({ x, y, w, h, cb }); }
+
+/* ---------- état ---------- */
+const O = { coup: 'cd', main: 1, revers: 'rv2', exo: 'guide', vit: .5 }, REC = {}, ROLL = {};
+try { const s = JSON.parse(localStorage.getItem('geste-juste') || '{}'); Object.assign(O, s.O); Object.assign(REC, s.REC); Object.assign(ROLL, s.ROLL); } catch (e) {}
+const save = () => { try { localStorage.setItem('geste-juste', JSON.stringify({ O, REC, ROLL })); } catch (e) {} };
+const id = () => O.coup === 'rv' ? O.revers : O.coup, NAME = { cd: 'Coup droit', rv1: 'Revers à une main', rv2: 'Revers à deux mains', sv: 'Service' };
+const S = { mode: 'vue', u: 0, H: 1.65, k: 1, anchor: V(), n: 0, results: [], wait: 0, gs: .35, sync: [], syncBest: 0 };
+let now = 0; const head = V(0, 1.65, 0), ball = { m: mesh(G.s, lam(0xdcf03c, { emissive: 0x4a5200 }), 0, 0, 0, .034), on: false }; scene.add(ball.m); ball.m.visible = false;
+
+function drawMenu() {
+  bg(ui); text(ui, 'Geste juste', 50, 74, 68, '#fffaf0', 900);
+  const rows = [['Coup', 'coup', [['cd', 'Coup droit'], ['rv', 'Revers'], ['sv', 'Service']]], ['Main', 'main', [[1, 'Droite'], [-1, 'Gauche']]], ['Revers', 'revers', [['rv2', 'À deux mains'], ['rv1', 'À une main']]], ['Exercice', 'exo', [['guide', 'Suivre le geste'], ['balles', 'Frapper des balles']]], ['Balles', 'vit', [[.5, 'Lentes'], [.75, 'Moyennes'], [1, 'Réelles']]]];
+  rows.forEach(([l, key, opts], r) => { const y = 140 + r * 112; text(ui, l, 50, y + 44, 34); const w = 810 / opts.length; opts.forEach(([v, s], i) => btn(ui, s, 245 + i * w, y, w - 12, 88, O[key] === v, () => { O[key] = v; save(); drawMenu(); })); });
+  btn(ui, 'Commencer', 50, 722, 1000, 116, false, start, true);
+  btn(ui, ROLL[rk()] === undefined ? 'Régler ma prise' : 'Refaire le réglage de prise', 50, 856, 490, 80, false, calib); btn(ui, 'Quitter la VR', 560, 856, 490, 80, false, () => renderer.xr.getSession()?.end());
+  text(ui, REC[id()] ? `Meilleure série en ${NAME[id()].toLowerCase()} : ${REC[id()]}/100` : 'A, B, X ou Y : revenir ici à tout moment', 50, 968, 28, '#c9dcd2'); ui.tex.needsUpdate = true; ui.redraw = drawMenu;
+}
+const rk = () => id() + O.main;
+function menu() { S.mode = 'menu'; ball.on = false; fb.m.visible = ghost.visible = false; refDots.count = myDots.count = 0; man.visible = false; ui.m.visible = true; drawMenu(); }
+function measure() { S.H = clamp(head.y, 1.1, 2.1); S.k = S.H / 1.65; S.anchor.set(head.x, 0, head.z); }
+function calib(auto) { S.auto = auto === true; measure(); S.mode = 'calib'; ui.m.visible = false; ghost.visible = true; setRacket(ghost, id(), .68, S.k, O.main, S.anchor); showFb('Règle ta prise', ['Place ta raquette comme la raquette bleue, au point d\'impact.', 'Tamis bien face au filet, tenue comme sur un vrai court.', 'Appuie sur la gâchette de ta main de frappe.']); }
+function doCalib(h) {
+  const q = h.grip.getWorldQuaternion(new T.Quaternion()), a = V(0, 0, -1).applyQuaternion(q), n = V(0, 0, -1).addScaledVector(a, a.z).normalize().applyQuaternion(q.invert());
+  ROLL[rk()] = Math.atan2(n.y, n.x); save(); snd.ding(); h.pulse(.8, 120); S.auto ? start() : menu();
+}
+function start() {
+  measure(); if (ROLL[rk()] === undefined) return calib(true); audio(); ui.m.visible = false; S.results = []; S.n = 0; S.u = 0; S.wait = 3; S.pend = null; S.hist = []; ball.on = false;
+  setDots(refDots, Array.from({ length: 44 }, (_, i) => pose(id(), .3 + i / 43 * .7, S.k, O.main).center.add(S.anchor)).filter(q => q.distanceTo(head) > .42)); myDots.count = 0;
+  if (O.exo === 'guide') { S.mode = 'guide'; S.gs = .35; S.sync = []; S.near = []; ghost.visible = man.visible = true; man.position.set(-sideX() * 1.7, 0, -2.6); man.rotation.y = 0; phaseFb(); }
+  else { S.mode = 'balles'; ghost.visible = man.visible = false; showFb(NAME[id()], O.coup === 'sv' ? ['Serre la gâchette de l\'autre main : une balle apparaît.', 'Lance-la vers le haut et relâche, puis frappe.', CFG.serie + ' services à noter.'] : ['Prépare-toi dès que le voyant de la machine s\'allume.', 'Les points bleus montrent le chemin idéal de la raquette.', CFG.serie + ' balles à noter.']); }
+  placeFb();
+}
+const sideX = () => (O.coup === 'rv' ? -1 : 1) * O.main; // côté où passe la balle
+function placeFb() { const s = O.mode === 'guide' ? 1 : -sideX(); fb.m.position.set(s * 1.5 + S.anchor.x, 1.45, S.anchor.z - 2.1); if (S.mode === 'guide') fb.m.position.x = sideX() * 1.6 + S.anchor.x; fb.m.lookAt(S.anchor.x, 1.5, S.anchor.z); fb.m.visible = true; }
+function showFb(title, lines) { bg(fb); text(fb, title, 50, 90, 64, '#dcf03c', 900); let y = 210; for (const l of lines) y = text(fb, l, 50, y, 44, '#fffaf0', 500, 800) + 90; fb.tex.needsUpdate = true; placeFb(); }
+
+/* ---------- suivre le geste ---------- */
+function phaseIdx(u) { const K = MOVES[id()].keys; let i = 0; while (i < K.length - 1 && u > (K[i][0] + K[i + 1][0]) / 2) i++; return i; }
+function phaseFb() {
+  const i = S.pi = phaseIdx(S.u), [n, t] = MOVES[id()].phases[i]; bg(fb); text(fb, n, 50, 90, 72, '#dcf03c', 900); text(fb, t, 50, 200, 46, '#fffaf0', 500, 800);
+  text(fb, 'Synchronisation', 50, 560, 40); text(fb, S.sync.length ? S.sync[S.sync.length - 1] + ' %' : 'Colle à la raquette bleue', 50, 650, S.sync.length ? 110 : 50, '#fffaf0', 900);
+  text(fb, `Vitesse du geste ${Math.round(S.gs * 100)} %. Elle monte quand tu dépasses 75 %.`, 50, 780, 36, '#c9dcd2', 500, 800); fb.tex.needsUpdate = true;
+}
+function guide(dt) {
+  const M = MOVES[id()]; if (S.wait > 0) S.wait -= dt; else S.u += dt * S.gs / M.dur; const u = clamp(S.u, 0, 1), p = setRacket(ghost, id(), u, S.k, O.main, S.anchor); poseMan(id(), u, O.main);
+  const c = p.center.add(S.anchor); S.near.push([now, c, p.hand.clone().add(S.anchor)]); while (now - S.near[0][0] > .35) S.near.shift();
+  if (R.ok) { let d = 9; for (const [, a, b] of S.near) d = Math.min(d, (a.distanceTo(R.c) + b.distanceTo(R.hand)) / 2); (S.ds ||= []).push(d); ghost.userData.m.color.setHex(d < .14 ? 0x2fb45a : d < .28 ? 0xffb000 : 0x1f6feb); }
+  const cb = pose(id(), .68, S.k, O.main).center.add(S.anchor); ball.m.visible = S.u < .68; ball.m.position.copy(cb);
+  if (S.lu < .68 && S.u >= .68) { snd.hit(.4); if (S.ds?.at(-1) < .2) hands.forEach(h => h.side === hitSide() && h.pulse(.7, 60)); } S.lu = S.u;
+  if (phaseIdx(u) !== S.pi) phaseFb();
+  if (S.u > 1.02) { const ds = S.ds || [9], m = ds.reduce((a, b) => a + b, 0) / ds.length, sc = Math.round(clamp(118 - m * 180, 0, 100)); S.sync.push(sc); if (sc >= 75) { S.gs = Math.min(1, S.gs + .1); snd.ding(); } else if (sc < 45) S.gs = Math.max(.25, S.gs - .05); S.ds = []; S.near = []; S.u = S.lu = 0; S.wait = .8; phaseFb(); }
+}
+
+/* ---------- mains et raquette ---------- */
+const hitSide = () => O.main === 1 ? 'right' : 'left';
+const ray = new T.Raycaster();
+const hands = [0, 1].map(i => {
+  const ctl = renderer.xr.getController(i), grip = renderer.xr.getControllerGrip(i); rig.add(ctl, grip);
+  const h = { ctl, grip, side: '', src: null, hist: [], btnWas: true, pulse(s, ms) { try { h.src?.gamepad?.hapticActuators?.[0]?.pulse(s, ms); } catch (e) {} } };
+  h.laser = new T.Line(new T.BufferGeometry().setFromPoints([V(), V(0, 0, -1)]), new T.LineBasicMaterial({ color: 0xffffff })); h.laser.visible = false; ctl.add(h.laser);
+  h.mitt = mesh(G.s, skin, 0, 0, 0, .035, .035, .05); grip.add(h.mitt);
+  ctl.addEventListener('connected', e => { h.src = e.data; h.side = e.data.handedness; }); ctl.addEventListener('disconnected', () => { h.src = null; h.side = ''; });
+  ctl.addEventListener('selectstart', () => { if (ui.m.visible) { const b = pick(h); if (b) { snd.tick(); b.cb(); } } else if (S.mode === 'calib' && h.side === hitSide()) doCalib(h); else if (S.mode === 'balles' && O.coup === 'sv' && h.side !== hitSide() && !ball.on && !S.pend) h.toss = true; });
+  ctl.addEventListener('selectend', () => { if (h.toss) { h.toss = false; const a = h.hist, n = a.length; if (n > 4) toss(a[n - 1].p, a[n - 1].p.clone().sub(a[n - 5].p).divideScalar(a[n - 1].t - a[n - 5].t)); } });
+  return h;
+});
+function pick(h) { ray.ray.origin.setFromMatrixPosition(h.ctl.matrixWorld); ray.ray.direction.set(0, 0, -1).transformDirection(h.ctl.matrixWorld); const x = ray.intersectObject(ui.m)[0]; h.dist = x?.distance; if (!x) return null; const px = x.uv.x * ui.w, py = (1 - x.uv.y) * ui.h; h.hi = ui.btns.findIndex(b => px > b.x && px < b.x + b.w && py > b.y && py < b.y + b.h); return ui.btns[h.hi]; }
+const R = { ok: false, c: V(), hand: V(), n: V(1), q: new T.Quaternion(), v: V(), hist: [] }; let fake = null;
+function readRacket() {
+  const h = hands.find(h => h.side === hitSide()); R.ok = false;
+  if (fake) { R.hand.copy(fake.hand); R.q.copy(fake.q); R.ok = true; }
+  else if (h?.src) { if (racket.parent !== h.grip) h.grip.add(racket); racket.rotation.z = ROLL[rk()] ?? (O.coup === 'sv' ? O.main * .8 : 0); racket.updateWorldMatrix(true, false); racket.getWorldPosition(R.hand); racket.getWorldQuaternion(R.q); R.ok = true; racket.visible = !ui.m.visible; h.mitt.visible = true; }
+  if (!R.ok) return; R.c.set(0, 0, -REACH).applyQuaternion(R.q).add(R.hand); R.n.set(1, 0, 0).applyQuaternion(R.q); if (R.n.z > 0) R.n.negate();
+  R.hist.push({ t: now, c: R.c.clone(), hand: R.hand.clone(), q: R.q.clone(), n: R.n.clone(), head: head.clone() }); while (R.hist.length > 2 && now - R.hist[0].t > 5) R.hist.shift();
+  const n = R.hist.length, a = R.hist[Math.max(0, n - 4)], b = R.hist[n - 1]; R.v.copy(b.c).sub(a.c).divideScalar(Math.max(.001, b.t - a.t)); b.sp = R.v.length();
+}
+
+/* ---------- balles ---------- */
+const GR = 9.81;
+function feed() {
+  const ref = pose(id(), .68, S.k, O.main).center, C = V(head.x + ref.x + (Math.random() - .5) * .16 * O.vit, .57 * S.H, head.z + ref.z), D = C.z - MACH.z;
+  const vy2 = Math.sqrt(2 * GR * (C.y + .08)), t2 = (vy2 + Math.sqrt(2 * GR * .08)) / GR, vy1 = vy2 / .75, T1 = (vy1 + Math.sqrt(vy1 * vy1 - 2 * GR * MACH.y)) / GR, f = t2 * .7 + T1, v1 = D / f, dx = (C.x - MACH.x) / f;
+  Object.assign(ball, { on: true, kind: 'feed', p: MACH.clone(), v: V(dx, GR * T1 - vy1, v1), ts: O.vit, spin: 0, t0: now, tb: now + T1 / O.vit, tc: now + (T1 + t2) / O.vit, hit: false, near: { d: 9 }, trail: 0 }); snd.pop(); lamp.material.color.setHex(0x3d4a45);
+}
+function toss(p, v) { Object.assign(ball, { on: true, kind: 'toss', p: p.clone(), v: v.clone(), ts: O.vit, spin: 0, t0: now, apex: p.clone(), hit: false, near: { d: 9 } }); }
+function fly(b, dt) { // renvoie vrai au rebond
+  const h = dt * b.ts, a = V(0, -GR, 0); if (b.hit) { const s = b.v.length(); a.addScaledVector(b.v, -.0195 * s); a.y -= b.spin * s * .016; }
+  b.p.addScaledVector(b.v, h).addScaledVector(a, h * h / 2); b.v.addScaledVector(a, h); if (b.p.y > .034 || b.v.y > 0) return false; b.p.y = .034; b.v.y *= -.75; b.v.x *= .7; b.v.z *= .7; return true;
+}
+function outcome(p, v, spin) { // où retombe la balle
+  const b = { p: p.clone(), v: v.clone(), ts: 1, spin, hit: true }; for (let i = 0; i < 900; i++) { const z = b.p.z; const r = fly(b, .008); if (z > NET && b.p.z <= NET && b.p.y < .98) return 'dans le filet'; if (r) { const far = O.coup === 'sv' ? NET - SVC : FAR; if (b.p.z > NET) return 'trop courte'; if (Math.abs(b.p.x) > 4.2) return 'dehors, sur le côté'; return b.p.z < far - .05 ? 'trop longue' : O.coup === 'sv' ? 'dans le carré' : 'dans le court'; } } return 'trop longue';
+}
+const inv = (q, o, p) => p.clone().sub(o).applyQuaternion(q.clone().invert());
+function tryHit(prevB) {
+  const n = R.hist.length; if (n < 5 || ball.hit) return; const A = R.hist[n - 2], C = R.hist[n - 1], d = R.c.distanceTo(ball.p); if (d < ball.near.d) ball.near = { d, r: R.c.clone(), b: ball.p.clone() };
+  const a = inv(A.q, A.hand, prevB), b = inv(C.q, C.hand, ball.p); let u = 1; if (a.x * b.x > 0) { if (Math.abs(b.x) > .04) return; } else u = Math.abs(a.x) / (Math.abs(a.x) + Math.abs(b.x) || 1);
+  const y = lerp(a.y, b.y, u), z = lerp(a.z, b.z, u) + REACH; if ((y / CFG.sweet[0]) ** 2 + (z / CFG.sweet[1]) ** 2 > 1) return;
+  const nn = A.n.clone().lerp(C.n, u).normalize(), vb = ball.v.clone().multiplyScalar(ball.ts), rel = vb.clone().sub(R.v), k = rel.dot(nn); if (Math.abs(k) < .5) return;
+  const P = prevB.clone().lerp(ball.p, u), tan = R.v.clone().addScaledVector(nn, -R.v.dot(nn)), out = vb.addScaledVector(nn, -(1 + CFG.restitution) * k).addScaledVector(rel.clone().addScaledVector(nn, -k), O.coup === 'sv' ? -.2 : -.6) /* entraînement par le cordage */, spin = clamp(tan.y, -8, O.coup === 'sv' ? 5 : 12);
+  Object.assign(ball, { hit: true, ts: 1, v: out, spin }); ball.p.copy(P).addScaledVector(out, .012); const sp = R.v.length(); snd.hit(clamp(sp / 14, .25, 1)); hands.forEach(h => h.side === hitSide() && h.pulse(clamp(.35 + sp / 25, 0, 1), 55));
+  S.pend = { t: now, u, i: C, P, n: nn, v: R.v.clone(), sp, out: outcome(ball.p, out, spin), off: Math.hypot(y / CFG.sweet[0], z / CFG.sweet[1]), tb: ball.tb, tc: ball.tc, t0: ball.t0, apex: ball.apex, kind: ball.kind };
+}
+
+/* ---------- analyse du geste ---------- */
+const band = (v, [lo, hi], fall) => clamp(v < lo ? 100 - (lo - v) / fall * 100 : v > hi ? 100 - (v - hi) / fall * 100 : 100, 0, 100), cm = v => Math.round(v * 100) + ' cm', deg = r => r * 180 / Math.PI;
+function analyse(c) {
+  const g = GOAL[id()], H = R.hist, pre = H.filter(s => s.t <= c.t && s.t >= Math.max(c.t0 - .3, O.coup === 'sv' ? c.t - 1.2 : 0)), post = H.filter(s => s.t > c.t), hd = c.i.head, s = O.main, out = [], front = hd.z - c.P.z, tilt = deg(Math.asin(clamp(c.n.y, -1, 1)));
+  const add = (k, sc, val, tip) => out.push({ k, s: Math.round(sc), val, tip });
+  const near = H.filter(q => Math.abs(q.t - c.t) < .05), a = near[0], b = near.at(-1), dv = b.c.clone().sub(a.c), climb = deg(Math.atan2(dv.y, Math.hypot(dv.x, dv.z)));
+  if (O.coup === 'sv') {
+    const ap = c.apex.y - S.H, w = band(ap, [.7 * S.k, 1.35 * S.k], .4); add('Lancer', w, cm(Math.max(0, ap)) + ' au-dessus des yeux', ap < .7 * S.k ? 'Lance la balle plus haut, bras tendu, pour avoir le temps d\'armer.' : 'Lance un peu moins haut : la balle doit presque s\'arrêter quand tu frappes.');
+    const low = Math.min(9, ...pre.filter(q => q.c.z > q.head.z + .05).map(q => q.c.y)), dr = low - S.H; add('Boucle dans le dos', band(-dr, [0, 2], .45), low === 9 ? 'absente' : dr < 0 ? cm(-dr) + ' sous les yeux' : cm(dr) + ' trop haut', 'Laisse tomber la tête de raquette dans ton dos avant de monter vers la balle.');
+    const hi = c.P.y - S.H, x = Math.min(band(hi, [.58 * S.k, 2], .35), band(front, g.impact, .35)); add('Point d\'impact', x, cm(hi) + ' de haut, ' + cm(front) + ' devant', hi < .58 * S.k ? 'Frappe plus haut : va chercher la balle bras tendu.' : front < g.impact[0] ? 'Lance la balle plus devant toi, dans le court.' : 'Lance la balle un peu moins loin devant.');
+    add('Tamis', band(tilt, g.tamis, 18), tilt > 0 ? 'ouvert de ' + Math.round(tilt) + '°' : 'fermé de ' + Math.round(-tilt) + '°', tilt > g.tamis[1] ? 'Le tamis regarde le ciel : monte plus et ferme le poignet à l\'impact.' : 'Tu rabats trop tôt : garde le bras haut plus longtemps.');
+    const f = Math.max(0, ...post.map(q => Math.min(band((q.head.x - q.hand.x) * s, [.05, 2], .35), band(S.H - q.hand.y, [.35, 3], .4)))); add('Finition', f, f > 70 ? 'complète' : 'écourtée', 'Laisse la raquette finir en bas, du côté opposé.');
+  } else {
+    const p = pre.find(q => q.c.z > q.head.z + .12), lead = p ? (c.tc - p.t) / (c.tc - c.tb) : 0; // 1 = prêt au rebond
+    add('Préparation', p ? band(lead, [.95, 99], .8) : 0, !p ? 'raquette pas reculée' : lead >= .95 ? 'prête au rebond' : (c.tb < p.t ? ((p.t - c.tb).toFixed(1).replace('.', ',') + ' s après le rebond') : 'juste à temps'), 'Prépare plus tôt : raquette en arrière avant que la balle rebondisse.');
+    const lat = (c.P.x - hd.x) * sideX(), sf = band(front, g.impact, .35), sl = band(lat, g.lat, .35); add('Point d\'impact', Math.min(sf, sl), front < 0 ? cm(-front) + ' derrière toi' : cm(front) + ' devant toi', sf <= sl ? (front < g.impact[0] ? `Tu frappes trop tard : prends la balle ${cm(g.impact[0] - front + .05)} plus devant.` : 'Tu frappes trop tôt : laisse venir un peu la balle.') : lat < g.lat[0] ? 'Tu es trop près de la balle : écarte-toi d\'un petit pas.' : 'Tu es trop loin de la balle : rapproche-toi.');
+    add('Bas vers haut', band(climb, g.monte, 18), (climb < 0 ? 'descend de ' : 'monte de ') + Math.abs(Math.round(climb)) + '°', climb < g.monte[0] ? 'Descends la raquette sous la balle, puis remonte en brossant.' : 'Tu brosses trop : traverse davantage la balle vers le filet.');
+    add('Tamis', band(tilt, g.tamis, 18), tilt > 0 ? 'ouvert de ' + Math.round(tilt) + '°' : 'fermé de ' + Math.round(-tilt) + '°', tilt > g.tamis[1] ? 'Ton tamis est trop ouvert : la balle va partir en l\'air.' : 'Ton tamis est trop fermé : la balle va dans le filet.');
+    const one = id() === 'rv1', f = Math.max(0, ...post.map(q => Math.min(band((q.hand.x - q.head.x) * s * (one ? 1 : O.coup === 'cd' ? -1 : 1), [one ? .2 : .08, 2], .35), band(q.hand.y / S.H, [one ? .85 : .76, 2], .25)))); add('Finition', f, f > 70 ? 'complète' : 'écourtée', one ? 'Finis bras haut et ouvert, sans casser le poignet.' : 'Va au bout : la main finit au-dessus de l\'épaule opposée.');
+  }
+  const score = Math.round(out.reduce((x, r) => x + r.s, 0) / out.length); return { rows: out, score, kmh: Math.round(c.sp * 3.6), out: c.out, off: c.off };
+}
+function drawRows(b, rows, y0, W) { const c = b.c; rows.forEach((r, i) => { const y = y0 + i * 82; text(b, r.k, 50, y, 34, '#fffaf0', 700); c.textAlign = 'right'; text(b, r.val ?? r.s + '/100', W - 50, y, 28, '#c9dcd2'); c.textAlign = 'left'; c.fillStyle = '#245346'; c.fillRect(50, y + 24, W - 100, 14); c.fillStyle = r.s >= 75 ? '#dcf03c' : r.s >= 45 ? '#ffb000' : '#ff6a4d'; c.fillRect(50, y + 24, (W - 100) * Math.max(.02, r.s / 100), 14); }); }
+function finish(c) {
+  const r = analyse(c); S.results.push(r); const w = r.rows.reduce((a, b) => b.s < a.s ? b : a); bg(fb);
+  text(fb, r.score + '/100', 50, 84, 84, '#dcf03c', 900); fb.c.textAlign = 'right'; text(fb, `${S.results.length} sur ${CFG.serie}`, 850, 84, 40); fb.c.textAlign = 'left'; text(fb, `Balle ${r.out}, raquette ${r.kmh} km/h`, 50, 158, 32, '#c9dcd2');
+  drawRows(fb, r.rows, 226, 900); text(fb, w.s < 75 ? w.tip : r.kmh < 60 && /courte|filet/.test(r.out) ? 'Geste propre. Accélère la tête de raquette pour passer le filet.' : r.off > .75 ? 'Geste propre, mais balle excentrée : garde les yeux dessus jusqu\'à l\'impact.' : 'Très propre. Refais exactement la même chose.', 50, 690, 46, '#fffaf0', 700, 800); fb.tex.needsUpdate = true;
+  const tr = R.hist.filter(q => q.t > c.t - .75), st = Math.max(1, tr.length / 60); setDots(myDots, Array.from({ length: Math.min(60, tr.length) }, (_, i) => tr[Math.floor(i * st)].c).filter(q => q.distanceTo(head) > .42)); if (r.score >= 80) snd.ding(); next();
+}
+function next() { S.n++; S.wait = CFG.pause; S.pend = null; if (S.n >= CFG.serie) S.end = now + 3.5; }
+function miss() {
+  const n = ball.near, sw = R.hist.filter(q => q.t > (ball.tc ?? now) - 1.2 && q.sp).reduce((a, b) => b.sp > (a?.sp || 0) ? b : a, null), dt = sw && ball.tc ? sw.t - ball.tc : 0, l = [];
+  if (!sw || sw.sp < 3.5) l.push('Pas de frappe détectée.', 'Lance ton geste quand la balle remonte du rebond.'); else if (dt < -.16) l.push('Trop tôt.', 'Laisse la balle venir à toi avant d\'accélérer.'); else if (dt > .16) l.push('Trop tard.', 'Prépare avant le rebond et déclenche plus tôt.'); else if (n.b) { const dy = n.r.y - n.b.y; l.push(dy > .15 ? 'Raquette trop haute de ' + cm(dy) + '.' : dy < -.15 ? 'Raquette trop basse de ' + cm(-dy) + '.' : 'Tout près : ' + cm(n.d) + ' d\'écart.', 'Garde les yeux sur la balle jusqu\'au cordage.'); }
+  showFb('Manqué', l); S.results.push(null); next();
+}
+function summary() {
+  const ok = S.results.filter(Boolean), avg = ok.length ? Math.round(S.results.reduce((a, r) => a + (r?.score || 0), 0) / S.results.length) : 0, rec = avg > (REC[id()] || 0); if (rec) { REC[id()] = avg; save(); }
+  S.mode = 'bilan'; fb.m.visible = false; myDots.count = refDots.count = 0; ui.m.visible = true;
+  const draw = ui.redraw = () => {
+    bg(ui); text(ui, avg + '/100', 50, 90, 100, '#dcf03c', 900); ui.c.textAlign = 'right'; text(ui, NAME[id()] + (rec ? ', record battu' : ''), 1050, 66, 38, '#fffaf0', 700); text(ui, `${ok.length} balles touchées sur ${CFG.serie}`, 1050, 118, 32, '#c9dcd2'); ui.c.textAlign = 'left';
+    if (ok.length) { const rows = ok[0].rows.map((r, i) => ({ k: r.k, s: Math.round(ok.reduce((a, o) => a + o.rows[i].s, 0) / ok.length) })), w = rows.reduce((a, b) => b.s < a.s ? b : a), j = rows.indexOf(w), worst = ok.reduce((a, o) => o.rows[j].s < a.rows[j].s ? o : a); drawRows(ui, rows, 210, 1100); text(ui, w.s >= 75 ? 'Geste solide. Passe à des balles plus rapides.' : 'À travailler : ' + worst.rows[j].tip, 50, 670, 42, '#fffaf0', 700, 1000); }
+    else text(ui, 'Commence par « Suivre le geste », puis reviens avec des balles lentes.', 50, 300, 46, '#fffaf0', 700, 1000);
+    btn(ui, 'Encore une série', 50, 830, 600, 120, false, start, true); btn(ui, 'Menu', 670, 830, 380, 120, false, menu); ui.tex.needsUpdate = true;
+  }; draw();
+}
+function rally(dt) {
+  const prev = ball.p?.clone();
+  if (ball.on) {
+    fly(ball, dt) && snd.bounce(ball.p); ball.m.position.copy(ball.p); if (!ball.hit && R.ok) tryHit(prev);
+    if (ball.apex && !ball.hit && ball.p.y > ball.apex.y) ball.apex.copy(ball.p);
+    if (!ball.hit && ball.kind === 'feed' && ball.p.z > head.z + .9) { ball.on = false; miss(); }
+    if (!ball.hit && ball.kind === 'toss' && ball.p.y < .1) { ball.on = false; if (R.hist.some(q => q.t > ball.t0 && q.sp > 6)) miss(); }
+    if (ball.hit && (now - (S.pend?.t ?? now - 9) > 4 && !S.pend || ball.p.z < FAR - 8 || ball.p.y > 40)) ball.on = false;
+  }
+  if (S.pend && now - S.pend.t > .9) finish(S.pend);
+  const th = hands.find(h => h.toss); ball.m.visible = ball.on || !!th; if (th && !ball.on) ball.m.position.copy(th.hist.at(-1)?.p || head);
+  if (S.end) { if (now > S.end) { S.end = 0; ball.on = false; summary(); } return; }
+  if (O.coup !== 'sv' && !S.pend && (!ball.on || ball.hit)) { S.wait -= dt; if (S.wait < .9 && !S.beep) { S.beep = true; lamp.material.color.setHex(0xff4a2f); snd.tick(); } if (S.wait <= 0) { S.beep = false; myDots.count = 0; feed(); } }
+  if (O.coup === 'sv' && th) myDots.count = 0;
+}
+
+/* ---------- sons ---------- */
+let AC, nb; function audio() { try { AC ||= new (window.AudioContext || window.webkitAudioContext)(); AC.resume(); if (!nb) { nb = AC.createBuffer(1, AC.sampleRate / 2, AC.sampleRate); const d = nb.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; } } catch (e) { AC = null; } }
+const env = (v, d) => { const g = AC.createGain(), t = AC.currentTime; g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.001, t + d); g.connect(AC.destination); return g; }, tone = (f, f2, d, v, type = 'sine') => { if (!AC) return; const o = AC.createOscillator(), t = AC.currentTime; o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f2, t + d); o.connect(env(v, d)); o.start(); o.stop(t + d); }, hiss = (f, d, v) => { if (!AC) return; const s = AC.createBufferSource(), q = AC.createBiquadFilter(); s.buffer = nb; q.type = 'bandpass'; q.frequency.value = f; s.connect(q).connect(env(v, d)); s.start(); s.stop(AC.currentTime + d); };
+const snd = { hit: p => { tone(420, 170, .1, .6 * p, 'triangle'); hiss(1400, .07, .9 * p); }, bounce: p => { const v = .35 / (1 + p.distanceTo(head) * .12); tone(190, 80, .09, v); hiss(500, .06, v); }, pop: () => { tone(150, 60, .12, .3); hiss(700, .1, .25); }, tick: () => tone(700, 690, .07, .15), ding: () => { tone(784, 780, .35, .2); setTimeout(() => tone(1175, 1170, .5, .2), 110); } };
+
+/* ---------- vue sans casque ---------- */
+let az = 2.5, el = .2, drag = null, played = 0; const cvs = renderer.domElement;
+cvs.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; cvs.setPointerCapture(e.pointerId); }); cvs.addEventListener('pointermove', e => { if (!drag) return; az -= (e.clientX - drag[0]) * .008; el = clamp(el + (e.clientY - drag[1]) * .005, .02, 1.2); drag = [e.clientX, e.clientY]; }); for (const n of ['pointerup', 'pointercancel']) cvs.addEventListener(n, () => { drag = null; });
+const chips = () => document.querySelectorAll('#row button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === O.coup));
+document.querySelectorAll('#row button').forEach(b => b.onclick = () => { O.coup = b.dataset.s; save(); S.u = 0; S.pi = -1; chips(); });
+$('speed').oninput = () => { $('sv').textContent = $('speed').value + ' %'; };
+function vue(dt) {
+  const m = MOVES[id()]; S.u += dt * $('speed').value / 100 / m.dur; if (S.u > 1 + .5 * $('speed').value / 100) S.u = 0; const u = Math.min(1, S.u); poseMan(id(), u, O.main); const i = phaseIdx(u); if (i !== S.pi) { S.pi = i; [$('pn').textContent, $('pt').textContent] = m.phases[i]; }
+  const c = pose(id(), .68, 1, O.main).center; ball.m.visible = true; const d = (S.u - .68) * m.dur; ball.m.position.copy(c); if (d > 0) ball.m.position.add(V(0, 3 * d - 4.9 * d * d, -16 * d)); else if (O.coup === 'sv') ball.m.position.y -= Math.max(0, 4.9 * d * d * .5 - .02) * (d > -.7 ? 1 : 0), ball.m.visible = d > -.7; else { ball.m.position.z += 9 * d; ball.m.position.y = Math.max(.034, c.y + Math.abs(d) * .6 - 4.9 * d * d * 1.2); ball.m.visible = d > -.52; }
+  const r = camera.aspect < 1 ? 4.2 / Math.max(.6, camera.aspect) : 4; camera.position.set(Math.sin(az) * Math.cos(el) * r, 1.3 + Math.sin(el) * r, Math.cos(az) * Math.cos(el) * r); camera.lookAt(0, 1.3, 0);
+}
+function toVue() { S.mode = 'vue'; S.u = 0; S.pi = -1; ball.on = false; ui.m.visible = fb.m.visible = ghost.visible = false; refDots.count = myDots.count = 0; man.visible = true; man.position.set(0, 0, 0); racket.visible = false; hands.forEach(h => { h.laser.visible = h.mitt.visible = false; }); $('panel').hidden = false; chips(); resize(); }
+
+/* ---------- entrée en VR ---------- */
+let align = -1; const vrOff = t => { $('vr').textContent = 'VR indisponible ici'; $('note').textContent = t; };
+async function enterVR() {
+  audio(); try { const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] }); s.addEventListener('end', () => { rig.position.set(0, 0, 0); rig.rotation.y = 0; camera.scale.set(1, 1, 1); toVue(); });
+    await renderer.xr.setSession(s); renderer.xr.getReferenceSpace()?.addEventListener?.('reset', () => { align = 5; }); align = 8; racket.visible = true; hands.forEach(h => { h.mitt.visible = true; }); menu(); } catch (e) { $('note').textContent = 'Le casque a refusé la session VR : ' + e.message; }
+}
+function alignRig() { const p = camera.position, q = new T.Euler().setFromQuaternion(camera.quaternion, 'YXZ'), o = V(p.x, 0, p.z).applyAxisAngle(up, -q.y); rig.rotation.y = -q.y; rig.position.set(-o.x, 0, -o.z); }
+(async () => { const here = 'Pour la VR, ouvre cette page dans le navigateur du casque, hors de claude.ai, en HTTPS ou sur localhost.'; if (!navigator.xr) return vrOff(here); try { if (await navigator.xr.isSessionSupported('immersive-vr')) { $('vr').disabled = false; $('vr').textContent = 'Entrer en VR'; } else vrOff(here); } catch (e) { vrOff(here); } resize(); })();
+$('vr').onclick = enterVR;
+
+/* ---------- boucle ---------- */
+function step(dt, t) {
+  now = t; if (S.mode === 'vue') return vue(dt); if (inXR() && align > 0 && --align === 0) alignRig();
+  rig.updateMatrixWorld(true); camera.getWorldPosition(head); readRacket(); let hov = -1;
+  for (const h of hands) { if (!h.src) continue; h.hist.push({ t: now, p: h.grip.getWorldPosition(V()).add(V(0, .04, 0)) }); if (h.hist.length > 8) h.hist.shift(); const b = !!(h.src.gamepad?.buttons[4]?.pressed || h.src.gamepad?.buttons[5]?.pressed); if (b && !h.btnWas) menu(); h.btnWas = b; h.laser.visible = ui.m.visible; if (ui.m.visible) { if (pick(h) && h.hi >= 0) hov = h.hi; h.laser.scale.z = h.dist || 3; } }
+  if (ui.m.visible && ui.hover !== hov) { ui.hover = hov; ui.redraw?.(); }
+  if (S.mode === 'guide') guide(dt); else if (S.mode === 'balles') rally(dt); else ball.m.visible = false;
+}
+let last = 0; function loop(ms) { const t = ms / 1000, dt = clamp(t - last, 0, .05); last = t; const s = renderer.xr.getSession(); if (!s || s.visibilityState === 'visible') step(dt, inXR() ? t : now + dt); renderer.render(scene, camera); }
+window.jeu = { S, O, R, REC, ROLL, ball, hands, ui, fb, step, start, menu, pose, faceNormal, toss, head, renderer, scene, camera, setFake: f => { fake = f; }, T, get now() { return now; } };
+toVue(); renderer.setAnimationLoop(loop); document.fonts?.load('700 40px Rubik').then(() => ui.m.visible && ui.redraw?.()).catch(() => {});
+</script>
+</body>
+</html>
